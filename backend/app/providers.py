@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
+import httpx
+
 from .ai.providers import anthropic, gemini, openai_compatible
 from .config import settings
 
@@ -87,9 +89,30 @@ def _model(
 
 def model_registry() -> list[Model]:
     return [
-        # Google Gemini
-        _model("gemini", "Google Gemini", settings.gemini_model, settings.gemini_api_key, settings.gemini_image_input),
+        # Google Gemini (Multimodal: Text, Vision, Native PDF)
+        _model("gemini", "Google Gemini", settings.gemini_model, settings.gemini_api_key, settings.gemini_image_input, free=True),
+        _model("gemini", "Google Gemini", "gemini-3.1-flash-lite", settings.gemini_api_key, True, display_name="Gemini 3.1 Flash Lite", free=True),
+        _model("gemini", "Google Gemini", "gemini-3.5-flash-lite", settings.gemini_api_key, True, display_name="Gemini 3.5 Flash Lite", free=True),
+        _model("gemini", "Google Gemini", "gemini-3.5-flash", settings.gemini_api_key, True, display_name="Gemini 3.5 Flash", free=True),
         # OpenRouter Vision & Free Models
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "nvidia/nemotron-3.5-lightning:free",
+            settings.openrouter_api_key,
+            image_input=False,
+            display_name="Nemotron 3.5 Lightning (Free)",
+            free=True,
+        ),
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "z-ai/glm-5.3:free",
+            settings.openrouter_api_key,
+            image_input=False,
+            display_name="GLM 5.3 (Free)",
+            free=True,
+        ),
         _model(
             "openrouter",
             "OpenRouter",
@@ -120,15 +143,6 @@ def model_registry() -> list[Model]:
         _model(
             "openrouter",
             "OpenRouter",
-            "nvidia/nemotron-3.5-lightning:free",
-            settings.openrouter_api_key,
-            image_input=False,
-            display_name="Nemotron 3.5 Lightning (Free)",
-            free=True,
-        ),
-        _model(
-            "openrouter",
-            "OpenRouter",
             "nvidia/nemotron-3.5-super-vl:free",
             settings.openrouter_api_key,
             image_input=True,
@@ -152,6 +166,16 @@ def model_registry() -> list[Model]:
             settings.groq_api_key,
             image_input=settings.groq_image_input,
             display_name="GPT-OSS 120B" if "120b" in settings.groq_model else "Llama 3.3 70B",
+            free=True,
+        ),
+        _model(
+            "groq",
+            "Groq",
+            "openai/gpt-oss-20b",
+            settings.groq_api_key,
+            image_input=False,
+            display_name="GPT-OSS 20B",
+            free=True,
         ),
         _model(
             "groq",
@@ -160,6 +184,7 @@ def model_registry() -> list[Model]:
             settings.groq_api_key,
             image_input=True,
             display_name="Qwen 3.8 27B",
+            free=True,
         ),
         # NVIDIA NIM
         _model(
@@ -229,9 +254,32 @@ async def stream_completion(
         raise RuntimeError(f"{model.provider} is not configured. Add its API key to backend/.env and restart the server.")
 
     if model.provider == "Google Gemini":
-        async for text in gemini.stream(model.raw_model_id, key, messages, on_usage):
-            yield text
-        return
+        active_id = "gemini-3.1-flash-lite" if model.raw_model_id == "gemini-3.8-flash" else model.raw_model_id
+        yielded = False
+        try:
+            async for text in gemini.stream(active_id, key, messages, on_usage):
+                yielded = True
+                yield text
+            return
+        except (RuntimeError, httpx.TimeoutException) as exc:
+            if yielded:
+                raise
+            last_exc: Exception = exc
+            for alt_id in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"):
+                if alt_id == active_id:
+                    continue
+                try:
+                    sent = False
+                    async for text in gemini.stream(alt_id, key, messages, on_usage):
+                        if not sent:
+                            sent = True
+                            yield f"*({model.name} unavailable; routed via {alt_id})*\n\n"
+                        yield text
+                    if sent:
+                        return
+                except (RuntimeError, httpx.TimeoutException) as alt_exc:
+                    last_exc = alt_exc
+            raise last_exc
 
     if model.provider == "OpenRouter":
         referer = next((o.strip().rstrip("/") for o in settings.omniassist_web_origin.split(",") if o.strip()), "http://localhost:5173")
@@ -253,18 +301,31 @@ async def stream_completion(
                 yielded = True
                 yield text
             return
-        except RuntimeError as exc:
+        except (RuntimeError, httpx.TimeoutException) as exc:
             err_str = str(exc).lower()
-            if yielded or not model.free or not any(code in err_str for code in ("503", "429", "404", "410", "unavailable", "temporarily busy", "rate limit")):
+            is_transient = isinstance(exc, httpx.TimeoutException) or any(
+                code in err_str for code in ("503", "429", "404", "410", "unavailable", "temporarily busy", "rate limit")
+            )
+            if yielded or not model.free or not is_transient:
                 raise
             has_images = any(item.get("images") for item in messages)
-            candidate_ids = [
-                "openrouter:openrouter/free",
-                "openrouter:google/gemma-4-26b-a4b-it:free",
-                "openrouter:google/gemma-4-31b-it:free",
-                *([] if has_images else ["openrouter:nvidia/nemotron-3.5-lightning:free"]),
-            ]
-            last_exc: RuntimeError = exc
+            has_documents = any(item.get("documents") for item in messages)
+            candidate_ids = (
+                [
+                    "openrouter:google/gemma-4-26b-a4b-it:free",
+                    "openrouter:google/gemma-4-31b-it:free",
+                    "openrouter:openrouter/free",
+                ]
+                if has_images
+                else [
+                    "openrouter:nvidia/nemotron-3.5-lightning:free",
+                    "openrouter:z-ai/glm-5.3:free",
+                    "openrouter:google/gemma-4-26b-a4b-it:free",
+                    "openrouter:google/gemma-4-31b-it:free",
+                    "openrouter:openrouter/free",
+                ]
+            )
+            last_exc: Exception = exc
             for cid in candidate_ids:
                 fallback = get_model(cid)
                 if not fallback or not fallback.key or fallback.id == model.id:
@@ -286,21 +347,61 @@ async def stream_completion(
                         yield text
                     if sent_notice:
                         return
-                except RuntimeError as fb_exc:
+                except (RuntimeError, httpx.TimeoutException) as fb_exc:
                     last_exc = fb_exc
+            cross_ids = ["gemini:gemini-3.1-flash-lite"] if has_documents else ["groq:qwen/qwen3.8-27b", "gemini:gemini-3.1-flash-lite"]
+            for cid in cross_ids:
+                fallback = get_model(cid)
+                if not fallback or not fallback.key:
+                    continue
+                try:
+                    sent_notice = False
+                    async for text in stream_completion(fallback, messages, on_usage):
+                        if not sent_notice:
+                            sent_notice = True
+                            yield f"*({model.name} is temporarily rate-limited upstream. Routed response via {fallback.provider} {fallback.name})*\n\n"
+                        yield text
+                    if sent_notice:
+                        return
+                except Exception as cross_exc:
+                    last_exc = cross_exc
             raise last_exc
 
     if model.provider == "NVIDIA NIM":
-        async for text in openai_compatible.stream(
-            model.provider,
-            settings.nvidia_base_url,
-            model.raw_model_id,
-            key,
-            messages,
-            on_usage,
-        ):
-            yield text
-        return
+        yielded = False
+        try:
+            async for text in openai_compatible.stream(
+                model.provider,
+                settings.nvidia_base_url,
+                model.raw_model_id,
+                key,
+                messages,
+                on_usage,
+            ):
+                yielded = True
+                yield text
+            return
+        except (RuntimeError, httpx.TimeoutException) as exc:
+            if yielded:
+                raise
+            has_documents = any(item.get("documents") for item in messages)
+            cross_ids = ["gemini:gemini-3.1-flash-lite"] if has_documents else ["groq:qwen/qwen3.8-27b", "gemini:gemini-3.1-flash-lite"]
+            for cid in cross_ids:
+                fallback = get_model(cid)
+                if not fallback or not fallback.key:
+                    continue
+                try:
+                    sent_notice = False
+                    async for text in stream_completion(fallback, messages, on_usage):
+                        if not sent_notice:
+                            sent_notice = True
+                            yield f"*({model.provider} is temporarily unavailable upstream. Routed response via {fallback.provider} {fallback.name})*\n\n"
+                        yield text
+                    if sent_notice:
+                        return
+                except Exception:
+                    continue
+            raise
 
     if model.provider == "OpenAI API":
         try:
