@@ -91,7 +91,7 @@ type ActivityEvent = {
   created_at: string
 }
 
-const API = import.meta.env.VITE_API_BASE_URL || ''
+const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '')
 let sessionToken = typeof window === 'undefined' ? '' : window.sessionStorage.getItem('omniassist.session') || ''
 
 const request = async <T,>(path: string, options?: RequestInit): Promise<T> => {
@@ -117,6 +117,7 @@ function App() {
   const [authPassword, setAuthPassword] = useState('')
   const [authInviteCode, setAuthInviteCode] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
+  const [authSlow, setAuthSlow] = useState(false)
   const [account, setAccount] = useState<{ id: string; email: string } | null>(null)
   const [models, setModels] = useState<Model[]>([])
   const [liveModel, setLiveModel] = useState<LiveModel | null>(null)
@@ -351,6 +352,7 @@ function App() {
   useEffect(() => {
     if (!token) {
       setConnection('ready')
+      fetch(`${API}/api/health`).catch(() => {})
       return
     }
     let live = true
@@ -977,54 +979,55 @@ function App() {
     }
   }
 
-  const authenticate = async (event: FormEvent) => {
-    event.preventDefault()
+  const runAuthRequest = async (action: () => Promise<{ access_token: string }>, fallbackError: string) => {
     setAuthBusy(true)
+    setAuthSlow(false)
     setError('')
+    const slowTimer = window.setTimeout(() => setAuthSlow(true), 3000)
     try {
-      const result = await request<{ access_token: string }>(`/api/auth/${authMode}`, {
-        method: 'POST',
-        body: JSON.stringify({ email: authEmail, password: authPassword, invite_code: authInviteCode })
-      })
+      const result = await action()
       sessionToken = result.access_token
       sessionStorage.setItem('omniassist.session', sessionToken)
       setToken(sessionToken)
       setAuthPassword('')
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not sign in.')
+      setError(e instanceof Error ? e.message : fallbackError)
     } finally {
+      window.clearTimeout(slowTimer)
+      setAuthSlow(false)
       setAuthBusy(false)
     }
   }
 
+  const authenticate = async (event: FormEvent) => {
+    event.preventDefault()
+    await runAuthRequest(
+      () =>
+        request<{ access_token: string }>(`/api/auth/${authMode}`, {
+          method: 'POST',
+          body: JSON.stringify({ email: authEmail, password: authPassword, invite_code: authInviteCode })
+        }),
+      'Could not sign in.'
+    )
+  }
+
   const loginAsGuest = async () => {
-    setAuthBusy(true)
-    setError('')
     const randomSuffix = Math.random().toString(36).substring(2, 8)
     const guestEmail = `guest_${randomSuffix}@omniassist.demo`
     const guestPassword = `Guest${randomSuffix}2026!`
-    try {
-      let result: { access_token: string }
+    await runAuthRequest(async () => {
       try {
-        result = await request<{ access_token: string }>('/api/auth/register', {
+        return await request<{ access_token: string }>('/api/auth/register', {
           method: 'POST',
           body: JSON.stringify({ email: guestEmail, password: guestPassword, invite_code: authInviteCode })
         })
       } catch {
-        result = await request<{ access_token: string }>('/api/auth/login', {
+        return await request<{ access_token: string }>('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ email: guestEmail, password: guestPassword })
         })
       }
-      sessionToken = result.access_token
-      sessionStorage.setItem('omniassist.session', sessionToken)
-      setToken(sessionToken)
-      setAuthPassword('')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not connect to guest demo session.')
-    } finally {
-      setAuthBusy(false)
-    }
+    }, 'Could not connect to guest demo session.')
   }
 
   const clearConversationSummary = async () => {
@@ -2090,7 +2093,7 @@ function App() {
             </label>
           )}
           <button className="auth-submit" disabled={authBusy}>
-            {authBusy ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'}
+            {authBusy ? (authSlow ? 'Waking up server…' : 'Please wait…') : authMode === 'login' ? 'Sign in' : 'Create account'}
           </button>
           <button
             type="button"

@@ -38,7 +38,7 @@ app.add_middleware(
         "http://127.0.0.1:8000",
         "https://omni-assist-l0u2fyr9u-buddepunagamani-2229s-projects.vercel.app",
         "https://omni-assist-snowy.vercel.app",
-        settings.omniassist_web_origin,
+        *[origin.strip().rstrip("/") for origin in settings.omniassist_web_origin.split(",") if origin.strip()],
     ],
     allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+)(:\d+)?|chrome-extension://[a-p]{32})$",
     allow_credentials=True,
@@ -697,10 +697,15 @@ async def upload_file(conversation_id: str = Form(...), file: UploadFile = File(
             if usage["bytes"] + len(processed.content) > MAX_STORED_BYTES_PER_CONVERSATION:
                 raise HTTPException(413, "This conversation has reached its 64 MiB file storage limit.")
         write_private_file(file_id, processed.content)
+        content_b64 = (
+            base64.b64encode(processed.content).decode("ascii")
+            if settings.turso_database_url.strip()
+            else None
+        )
         with transaction() as conn:
-            conn.execute("INSERT INTO files(id,conversation_id,filename,mime_type,size_bytes,extracted_text,created_at) VALUES(?,?,?,?,?,?,?)",
+            conn.execute("INSERT INTO files(id,conversation_id,filename,mime_type,size_bytes,extracted_text,content_b64,created_at) VALUES(?,?,?,?,?,?,?,?)",
                          (file_id, conversation_id, processed.filename, processed.mime_type,
-                          len(processed.content), processed.extracted_text, now()))
+                          len(processed.content), processed.extracted_text, content_b64, now()))
             if processed.extracted_text:
                 index_file(conn, file_id, processed.extracted_text, now())
             row = conn.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
@@ -973,6 +978,16 @@ async def chat_stream(body: ChatRequest, user: dict = Depends(current_user)):
     return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _load_file_bytes(file_id: str, record) -> bytes | None:
+    raw = read_file_bytes(file_id)
+    if raw is not None:
+        return raw
+    encoded = record["content_b64"] if "content_b64" in record.keys() else None
+    if encoded:
+        return base64.b64decode(encoded)
+    return None
+
+
 def _provider_context(conn, conversation_id: str, rows, model) -> list[dict]:
     result = []
     image_budget = settings.max_upload_bytes
@@ -992,13 +1007,13 @@ def _provider_context(conn, conversation_id: str, rows, model) -> list[dict]:
             if record["mime_type"].startswith("image/"):
                 content += f"\n[Attached image: {record['filename']}]"
                 if model.image_input and image_count < 3:
-                    raw = read_file_bytes(file_id)
+                    raw = _load_file_bytes(file_id, record)
                     if raw is not None and len(raw) <= image_budget:
                         images.append({"mime_type": record["mime_type"], "data": base64.b64encode(raw).decode("ascii")})
                         image_budget -= len(raw)
                         image_count += 1
             elif record["mime_type"] == "application/pdf" and model.provider in ("Google Gemini", "Anthropic Claude"):
-                raw = read_file_bytes(file_id)
+                raw = _load_file_bytes(file_id, record)
                 if raw is not None and len(raw) <= image_budget:
                     documents.append({"mime_type": "application/pdf", "data": base64.b64encode(raw).decode("ascii")})
                     image_budget -= len(raw)

@@ -10,6 +10,8 @@ _ENV_FILE = str(_BACKEND_DIR / ".env")
 
 class Settings(BaseSettings):
     database_path: str = Field(default=_DEFAULT_DB, validation_alias=AliasChoices("OMNIASSIST_DATABASE_PATH", "database_path"))
+    turso_database_url: str = Field(default="", validation_alias=AliasChoices("TURSO_DATABASE_URL", "turso_database_url"))
+    turso_auth_token: str = Field(default="", validation_alias=AliasChoices("TURSO_AUTH_TOKEN", "turso_auth_token"))
     upload_dir: str = Field(default=_DEFAULT_UPLOADS, validation_alias=AliasChoices("OMNIASSIST_UPLOAD_DIR", "upload_dir"))
     max_upload_bytes: int = Field(default=7 * 1024 * 1024, gt=0, le=7 * 1024 * 1024, validation_alias=AliasChoices("OMNIASSIST_MAX_UPLOAD_BYTES", "max_upload_bytes"))
     gemini_api_key: str = ""
