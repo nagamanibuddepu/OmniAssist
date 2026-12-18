@@ -92,7 +92,7 @@ flowchart LR
 | FastAPI backend | Authentication, REST APIs, streaming responses, WebSockets, action control, and persistence |
 | Provider gateway | Converts one application request into provider-specific API calls |
 | RAG engine | Extracts uploaded documents, creates local hashed-vector chunks, and retrieves relevant context |
-| SQLite | Stores users, chats, uploaded-file metadata, memories, actions, usage, and RAG vectors |
+| SQLite / Turso (libSQL) | Stores users, chats, uploaded files, memories, actions, usage, and RAG vectors |
 | External providers | Generate text, images, or live media responses |
 
 ## Data Flow
@@ -302,9 +302,12 @@ Backend configuration is read from `backend/.env`, the process environment, or t
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `OMNIASSIST_DATABASE_PATH` | SQLite database location | `backend/data/omniassist.db` |
+| `OMNIASSIST_DATABASE_PATH` | SQLite database location (when Turso is unset) | `backend/data/omniassist.db` |
+| `TURSO_DATABASE_URL` | Remote Turso (libSQL) database URL (`libsql://` or `https://`) | Empty |
+| `TURSO_AUTH_TOKEN` | Turso database authentication token | Empty |
 | `OMNIASSIST_UPLOAD_DIR` | Uploaded file storage location | `backend/data/uploads` |
 | `OMNIASSIST_MAX_UPLOAD_BYTES` | Maximum upload size | `7340032` bytes |
+| `OMNIASSIST_WEB_ORIGIN` | Allowed frontend origin(s), comma-separated | `http://localhost:5173` |
 | `OMNIASSIST_AUTH_SECRET` | JWT signing secret | Generated fallback |
 | `OMNIASSIST_REGISTRATION_INVITE_CODE` | Optional registration invite code | Empty |
 | `OMNIASSIST_DAILY_PROVIDER_REQUEST_LIMIT` | Daily provider request limit per user | `0` (disabled) |
@@ -314,6 +317,8 @@ Backend configuration is read from `backend/.env`, the process environment, or t
 | `TAVILY_API_KEY` | Tavily web search credential | Empty |
 
 Each provider also supports a configurable API key and model variable; see `backend/.env.example` for the complete list.
+
+For production web builds, set `VITE_API_BASE_URL` in the frontend build environment (for example on Vercel) to the deployed backend base URL.
 
 ## API Overview
 
@@ -336,17 +341,31 @@ Most user data and action endpoints require an authenticated bearer token. Inter
 
 ## Data and Storage
 
-OmniAssist uses SQLite and backend-managed filesystem storage. Runtime data includes:
+OmniAssist uses local SQLite and backend-managed filesystem storage by default. When `TURSO_DATABASE_URL` is configured, OmniAssist connects to a remote **Turso (libSQL)** database over HTTPS (`/v2/pipeline`) and stores uploaded file payloads in the database as a fallback so accounts, conversations, memories, and attachments persist across ephemeral container restarts. Runtime data includes:
 
 - Registered users and authentication records
 - Conversations and messages
-- Uploaded file metadata and extracted text
+- Uploaded file metadata, extracted text, and remote attachment fallback data
 - Document chunks and local RAG vectors
 - User memories
 - Proposed browser actions and results
 - Model usage and cost-estimate records
 
 Database and upload paths can be changed through environment variables. Do not store secrets or credentials in the database or in client-side source files.
+
+## Deployment (Vercel + Render + Turso)
+
+Because free-tier PaaS hosts such as Render Free Web Services use an ephemeral filesystem that resets on sleep or redeploy, pair Render with **Turso** so accounts and workspace data persist:
+
+1. **Turso (Database):** Create a database and copy its `TURSO_DATABASE_URL` (`libsql://...`) and read/write `TURSO_AUTH_TOKEN`.
+2. **Render (Backend):**
+   - **Root Directory:** `backend`
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+   - **Environment Variables:** Set `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, a persistent `OMNIASSIST_AUTH_SECRET`, `OMNIASSIST_WEB_ORIGIN` (your Vercel URL), and your AI/search provider keys.
+3. **Vercel (Frontend):**
+   - **Root Directory:** `apps/web`
+   - **Environment Variables:** Set `VITE_API_BASE_URL` to your Render backend URL (redeploy after changing it so Vite bakes it into the bundle).
 
 ## Testing
 
