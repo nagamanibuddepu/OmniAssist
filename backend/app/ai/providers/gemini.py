@@ -19,17 +19,33 @@ async def stream(model: str, api_key: str, messages: list[dict], on_usage: Calla
     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=15)) as client:
         async with client.stream("POST", url, json=body) as response:
             if response.is_error:
-                raise provider_error("Gemini", response)
+                raise await provider_error("Gemini", response)
             async for raw in event_data(response):
                 try:
                     payload = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(payload, dict) and payload.get("error"):
+                    err = payload["error"]
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"Gemini error: {msg or 'Request failed.'}")
+                try:
                     usage = payload.get("usageMetadata", {})
                     if on_usage and usage:
                         on_usage({"input_tokens": usage.get("promptTokenCount"),
                                   "output_tokens": (usage.get("candidatesTokenCount", 0) or 0) + (usage.get("thoughtsTokenCount", 0) or 0),
                                   "cached_input_tokens": usage.get("cachedContentTokenCount", 0)})
-                    text = payload["candidates"][0]["content"]["parts"][0].get("text", "")
-                    if text:
-                        yield text
+                    candidates = payload.get("candidates") or []
+                    if not candidates:
+                        continue
+                    part_list = (candidates[0].get("content") or {}).get("parts") or []
+                    for part in part_list:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("thought"):
+                            continue
+                        text = part.get("text", "")
+                        if text:
+                            yield text
                 except (ValueError, KeyError, IndexError, TypeError):
                     continue

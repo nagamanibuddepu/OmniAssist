@@ -12,12 +12,12 @@ async def event_data(response: httpx.Response) -> AsyncIterator[str]:
                 yield value
 
 
-def provider_error(provider: str, response: httpx.Response) -> RuntimeError:
+async def provider_error(provider: str, response: httpx.Response) -> RuntimeError:
     detail = ""
     error_code = ""
     error_type = ""
     try:
-        content = response.read()
+        content = await response.aread()
         if content:
             data = json.loads(content)
             if isinstance(data, dict):
@@ -41,16 +41,20 @@ def provider_error(provider: str, response: httpx.Response) -> RuntimeError:
             or "quota" in detail.lower()
         ):
             return RuntimeError(
-                f"{provider} credit balance exhausted ($0 balance). OpenAI requires adding a prepaid credit balance at https://platform.openai.com/settings/organization/billing before API keys can be used. In the meantime, use free multimodal models like OpenRouter Nemotron 3.5 Super VL, Google Gemini Flash, or Groq Qwen 3.8."
+                f"{provider} credit balance exhausted ($0 balance). OpenAI requires adding a prepaid credit balance at https://platform.openai.com/settings/organization/billing before API keys can be used. In the meantime, use free multimodal models like OpenRouter Gemma 4 31B (Free), Google Gemini Flash, or Groq Qwen 3.8."
             )
         if "rate-limited upstream" in detail.lower() or "temporarily" in detail.lower():
             return RuntimeError(
-                f"{provider} free-tier route is temporarily busy upstream: {detail}. Switch to Nemotron 3.5 Super VL (Free) or Groq for instant responses."
+                f"{provider} free-tier route is temporarily busy upstream: {detail}. Switch to Gemma 4 31B (Free) or Groq for instant responses."
             )
         return RuntimeError(f"{provider} rate limit exceeded (429). {detail}".strip())
 
     if response.status_code in (404, 410):
         return RuntimeError(f"{provider} model retired or unavailable ({response.status_code}): {detail or 'The requested model is no longer available on this provider.'}")
+
+    if response.status_code == 503:
+        suffix = f": {detail[:300]}" if detail else " — the upstream model endpoint is temporarily unavailable."
+        return RuntimeError(f"{provider} service unavailable (503){suffix}")
 
     if detail:
         return RuntimeError(f"{provider} error ({response.status_code}): {detail[:300]}")

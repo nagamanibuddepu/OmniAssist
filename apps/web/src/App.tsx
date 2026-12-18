@@ -702,7 +702,7 @@ function App() {
             }
           }
         }
-        if (event.type === 'error') throw new Error(event.message)
+        if (event.type === 'error') throw new Error(event.message || 'The response failed.')
       }
       while (true) {
         const { value, done } = await reader.read()
@@ -729,17 +729,26 @@ function App() {
         setMessages(current => (current.at(-1)?.content ? current : current.slice(0, -1)))
         await loadConversations()
       } else {
-        const errorMsg = e instanceof Error ? e.message : 'The response failed.'
+        const errorMsg = e instanceof Error && e.message.trim() ? e.message.trim() : 'The response failed.'
         setError(errorMsg)
         setMessages(current => {
           const last = current.at(-1)
-          if (last && last.role === 'assistant' && !last.content) {
+          if (last && last.role === 'assistant') {
+            if (!last.content) {
+              return [
+                ...current.slice(0, -1),
+                {
+                  role: 'assistant',
+                  content: `⚠️ **Unable to complete response**\n\n${errorMsg}\n\n*Tip: Check that the backend server is running and the selected model is configured with a valid API key.*`,
+                  model_id: modelId
+                }
+              ]
+            }
             return [
               ...current.slice(0, -1),
               {
-                role: 'assistant',
-                content: `⚠️ **Unable to complete response**\n\n${errorMsg}\n\n*Tip: Check that the backend server is running and the selected model is configured with a valid API key.*`,
-                model_id: modelId
+                ...last,
+                content: `${last.content}\n\n⚠️ **Unable to complete response**\n\n${errorMsg}`
               }
             ]
           }

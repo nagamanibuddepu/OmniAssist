@@ -89,7 +89,43 @@ def model_registry() -> list[Model]:
     return [
         # Google Gemini
         _model("gemini", "Google Gemini", settings.gemini_model, settings.gemini_api_key, settings.gemini_image_input),
-        # OpenRouter Vision Models
+        # OpenRouter Vision & Free Models
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "openrouter/free",
+            settings.openrouter_api_key,
+            image_input=True,
+            display_name="OpenRouter Auto (Free)",
+            free=True,
+        ),
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "google/gemma-4-31b-it:free",
+            settings.openrouter_api_key,
+            image_input=True,
+            display_name="Gemma 4 31B (Free)",
+            free=True,
+        ),
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "google/gemma-4-26b-a4b-it:free",
+            settings.openrouter_api_key,
+            image_input=True,
+            display_name="Gemma 4 26B (Free)",
+            free=True,
+        ),
+        _model(
+            "openrouter",
+            "OpenRouter",
+            "nvidia/nemotron-3.5-lightning:free",
+            settings.openrouter_api_key,
+            image_input=False,
+            display_name="Nemotron 3.5 Lightning (Free)",
+            free=True,
+        ),
         _model(
             "openrouter",
             "OpenRouter",
@@ -198,21 +234,61 @@ async def stream_completion(
         return
 
     if model.provider == "OpenRouter":
+        referer = next((o.strip().rstrip("/") for o in settings.omniassist_web_origin.split(",") if o.strip()), "http://localhost:5173")
         headers = {
-            "HTTP-Referer": settings.omniassist_web_origin or "http://localhost:5173",
+            "HTTP-Referer": referer,
             "X-Title": "OmniAssist",
         }
-        async for text in openai_compatible.stream(
-            model.provider,
-            settings.openrouter_base_url,
-            model.raw_model_id,
-            key,
-            messages,
-            on_usage,
-            extra_headers=headers,
-        ):
-            yield text
-        return
+        yielded = False
+        try:
+            async for text in openai_compatible.stream(
+                model.provider,
+                settings.openrouter_base_url,
+                model.raw_model_id,
+                key,
+                messages,
+                on_usage,
+                extra_headers=headers,
+            ):
+                yielded = True
+                yield text
+            return
+        except RuntimeError as exc:
+            err_str = str(exc).lower()
+            if yielded or not model.free or not any(code in err_str for code in ("503", "429", "404", "410", "unavailable", "temporarily busy", "rate limit")):
+                raise
+            has_images = any(item.get("images") for item in messages)
+            candidate_ids = [
+                "openrouter:openrouter/free",
+                "openrouter:google/gemma-4-26b-a4b-it:free",
+                "openrouter:google/gemma-4-31b-it:free",
+                *([] if has_images else ["openrouter:nvidia/nemotron-3.5-lightning:free"]),
+            ]
+            last_exc: RuntimeError = exc
+            for cid in candidate_ids:
+                fallback = get_model(cid)
+                if not fallback or not fallback.key or fallback.id == model.id:
+                    continue
+                try:
+                    sent_notice = False
+                    async for text in openai_compatible.stream(
+                        fallback.provider,
+                        settings.openrouter_base_url,
+                        fallback.raw_model_id,
+                        key,
+                        messages,
+                        on_usage,
+                        extra_headers=headers,
+                    ):
+                        if not sent_notice:
+                            sent_notice = True
+                            yield f"*({model.name} is temporarily unavailable upstream. Routed response via {fallback.name})*\n\n"
+                        yield text
+                    if sent_notice:
+                        return
+                except RuntimeError as fb_exc:
+                    last_exc = fb_exc
+            raise last_exc
 
     if model.provider == "NVIDIA NIM":
         async for text in openai_compatible.stream(

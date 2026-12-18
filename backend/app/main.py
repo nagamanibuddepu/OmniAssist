@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator
 
+import httpx
+
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -973,7 +975,14 @@ async def chat_stream(body: ChatRequest, user: dict = Depends(current_user)):
                                 _activity(conn,user["id"],body.conversation_id,"conversation_summarized",{"summary_through":summary_through,"characters":len(compact_summary)})
             yield ndjson({"type": "done"})
         except Exception as exc:
-            yield ndjson({"type": "error", "message": str(exc)[:700]})
+            if isinstance(exc, httpx.TimeoutException):
+                msg = f"{model.provider} timed out before responding. Please try again or switch models."
+            elif isinstance(exc, httpx.RequestError):
+                detail = str(exc).strip()
+                msg = f"Network error contacting {model.provider}: {detail or type(exc).__name__}"
+            else:
+                msg = str(exc).strip() or f"{model.provider} request failed ({type(exc).__name__})."
+            yield ndjson({"type": "error", "message": msg[:700]})
 
     return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

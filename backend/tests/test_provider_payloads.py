@@ -3,6 +3,9 @@ import unittest
 from unittest.mock import patch
 
 from app.ai.providers import anthropic, gemini, openai_compatible
+from app.ai.providers.sse import provider_error
+from app.config import settings
+from app.providers import get_model, stream_completion
 
 
 class FakeResponse:
@@ -107,6 +110,86 @@ class ProviderPayloadTests(unittest.IsolatedAsyncioTestCase):
             output=[part async for part in gemini.stream("gemini-model","server-key",[{"role":"user","content":"hi"}],reports.append)]
         self.assertEqual(output,["ok"])
         self.assertEqual(reports[-1],{"input_tokens":20,"output_tokens":6,"cached_input_tokens":5})
+
+    async def test_provider_error_reads_async_stream_body(self):
+        class FakeErrorResponse:
+            status_code = 503
+
+            async def aread(self):
+                return json.dumps({"error": {"message": "Upstream provider unavailable"}}).encode("utf-8")
+
+        err = await provider_error("OpenRouter", FakeErrorResponse())
+        self.assertIn("503", str(err))
+        self.assertIn("Upstream provider unavailable", str(err))
+
+    async def test_gemini_skips_thought_parts_and_reads_subsequent_text_part(self):
+        fake = FakeClient(json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "internal thought"},
+                        {"text": "visible answer"},
+                    ]
+                }
+            }]
+        }))
+        with patch("app.ai.providers.gemini.httpx.AsyncClient", return_value=fake):
+            output = [part async for part in gemini.stream("gemini-model", "server-key", [{"role": "user", "content": "hi"}])]
+        self.assertEqual(output, ["visible answer"])
+
+    async def test_openrouter_503_retries_and_falls_back_through_free_chain(self):
+        class ErrorStreamResponse:
+            is_error = True
+
+            def __init__(self, status_code, message):
+                self.status_code = status_code
+                self._message = message
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def aread(self):
+                return json.dumps({"error": {"message": self._message}}).encode("utf-8")
+
+        class RoutingClient:
+            def __init__(self):
+                self.models_called = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def stream(self, _method, _url, **kwargs):
+                model_name = kwargs["json"]["model"]
+                self.models_called.append(model_name)
+                if "nemotron-3.5-super-vl" in model_name:
+                    return ErrorStreamResponse(503, "No instances available")
+                if model_name == "openrouter/free":
+                    return ErrorStreamResponse(429, "Rate limited")
+                return FakeResponse([f"data: {json.dumps({'choices': [{'delta': {'content': 'Recovered response'}}]})}"])
+
+        prev_key = settings.openrouter_api_key
+        settings.openrouter_api_key = "or-test-key"
+        routing_client = RoutingClient()
+        try:
+            model = get_model("openrouter:nvidia/nemotron-3.5-super-vl:free")
+            with patch("app.ai.providers.openai_compatible.httpx.AsyncClient", return_value=routing_client), \
+                 patch("asyncio.sleep", return_value=None):
+                output = [part async for part in stream_completion(model, [{"role": "user", "content": "Hello"}])]
+        finally:
+            settings.openrouter_api_key = prev_key
+
+        joined = "".join(output)
+        self.assertIn("Gemma 4 26B (Free)", joined)
+        self.assertIn("Recovered response", joined)
+        self.assertEqual(routing_client.models_called.count("nvidia/nemotron-3.5-super-vl:free"), 2)
+        self.assertIn("openrouter/free", routing_client.models_called)
+        self.assertIn("google/gemma-4-26b-a4b-it:free", routing_client.models_called)
 
 
 if __name__ == "__main__":

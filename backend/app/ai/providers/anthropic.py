@@ -19,7 +19,7 @@ async def stream(model: str, api_key: str, messages: list[dict], on_usage: Calla
     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=15)) as client:
         async with client.stream("POST", "https://api.anthropic.com/v1/messages", headers=headers, json=body) as response:
             if response.is_error:
-                raise provider_error("Anthropic", response)
+                raise await provider_error("Anthropic", response)
             input_tokens = cached_input_tokens = cache_write_input_tokens = 0
             async for raw in event_data(response):
                 try:

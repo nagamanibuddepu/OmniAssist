@@ -80,7 +80,7 @@ async def stream(
 
         async with client.stream("POST", url, headers=headers, json=body) as response:
             status_code = getattr(response, "status_code", 200)
-            if status_code == 429 and provider == "OpenRouter":
+            if status_code in (429, 503) and provider == "OpenRouter":
                 import asyncio
                 await asyncio.sleep(1.5)
                 async with client.stream("POST", url, headers=headers, json=body) as retry_resp:
@@ -88,19 +88,19 @@ async def stream(
                         async for chunk in _iterate_stream(retry_resp):
                             yield chunk
                         return
-                    raise provider_error(provider, retry_resp)
+                    raise await provider_error(provider, retry_resp)
 
             if status_code in (404, 410) and provider == "NVIDIA NIM" and active_model != "nvidia/nemotron-3.5-super-vl-120b-a12b":
                 body["model"] = "nvidia/nemotron-3.5-super-vl-120b-a12b"
                 async with client.stream("POST", url, headers=headers, json=body) as fallback_resp:
                     if fallback_resp.is_error:
-                        raise provider_error(provider, fallback_resp)
+                        raise await provider_error(provider, fallback_resp)
                     async for chunk in _iterate_stream(fallback_resp):
                         yield chunk
                 return
 
             if response.is_error:
-                raise provider_error(provider, response)
+                raise await provider_error(provider, response)
 
             async for chunk in _iterate_stream(response):
                 yield chunk
